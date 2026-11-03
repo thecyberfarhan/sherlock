@@ -880,7 +880,34 @@ def main():
         ),
     )
 
+    parser.add_argument(
+        "--retry",
+        metavar="N",
+        type=int,
+        dest="retry",
+        default=0,
+        help=(
+            "Re-check sites that came back Unknown (timeout, connection error, "
+            "rate limit) up to N more times before giving up on them. Sites "
+            "already Claimed/Available/Illegal/WAF are left alone -- only the "
+            "ones a transient error prevented from being classified at all are "
+            "retried. Default is 0 (no retries)."
+        ),
+    )
+
+    parser.add_argument(
+        "--markdown",
+        action="store_true",
+        dest="markdown",
+        default=False,
+        help="Create a Markdown (.md) table report, written the same way --output/--folderoutput resolve every other format.",
+    )
+
     args = parser.parse_args()
+
+    if args.retry < 0:
+        print("--retry must be 0 or a positive integer.")
+        sys.exit(1)
 
     # If the user presses CTRL-C, exit gracefully without throwing errors
     signal.signal(signal.SIGINT, handler)
@@ -1028,6 +1055,10 @@ def main():
         return base
 
     for username in all_usernames:
+        # When --retry is used, verification is deferred until after the retry
+        # passes so a site that only succeeds on a retry still gets verified;
+        # verify_claims() is called by hand afterwards in that case instead of
+        # letting sherlock() run it internally on the first pass only.
         results = sherlock(
             username,
             site_data,
@@ -1035,8 +1066,44 @@ def main():
             dump_response=args.dump_response,
             proxy=args.proxy,
             timeout=args.timeout,
-            verify=args.verify,
+            verify=False if args.retry else args.verify,
         )
+
+        retry_attempt = 0
+        while retry_attempt < args.retry:
+            unknown_sites = {
+                social_network: site_data[social_network]
+                for social_network, site_result in results.items()
+                if site_result["status"].status == QueryStatus.UNKNOWN
+            }
+            if not unknown_sites:
+                break
+            retry_attempt += 1
+            print(
+                f"\n[*] Retrying {len(unknown_sites)} site(s) that returned Unknown "
+                f"(attempt {retry_attempt}/{args.retry})..."
+            )
+            retry_results = sherlock(
+                username,
+                unknown_sites,
+                query_notify,
+                dump_response=args.dump_response,
+                proxy=args.proxy,
+                timeout=args.timeout,
+                verify=False,
+            )
+            results.update(retry_results)
+
+        if args.retry and args.verify:
+            claimed = [
+                (social_network, site_data[social_network])
+                for social_network, site_result in results.items()
+                if site_result["status"].status == QueryStatus.CLAIMED
+            ]
+            if claimed:
+                query_notify.verify_start(len(claimed))
+                verify_claims(claimed, query_notify, proxy=args.proxy, timeout=args.timeout)
+                query_notify.verify_finish()
 
         if args.output_txt:
             result_file = output_path(username, "txt")
@@ -1109,6 +1176,29 @@ def main():
                             response_time_s,
                         ]
                     )
+        if args.markdown:
+            result_file = output_path(username, "md")
+            rows = []
+            for site in results:
+                if (
+                    args.print_found
+                    and not args.print_all
+                    and results[site]["status"].status != QueryStatus.CLAIMED
+                ):
+                    continue
+                status = results[site]["status"]
+                status_text = str(status.status)
+                if status.confidence == "low":
+                    status_text += " ⚠️ low confidence"
+                url = results[site]["url_user"] if status.status == QueryStatus.CLAIMED else ""
+                rows.append((site, status_text, url))
+            with open(result_file, "w", encoding="utf-8") as md_report:
+                md_report.write(f"# Sherlock results for `{username}`\n\n")
+                md_report.write("| Site | Status | URL |\n")
+                md_report.write("| --- | --- | --- |\n")
+                for site, status_text, url in rows:
+                    link = f"[{url}]({url})" if url else ""
+                    md_report.write(f"| {site} | {status_text} | {link} |\n")
         if args.xlsx:
             usernames = []
             names = []

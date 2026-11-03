@@ -2,12 +2,27 @@
 
 This is a fork of [sherlock-project/sherlock](https://github.com/sherlock-project/sherlock) with a few
 additions on top of upstream, built around one idea: a username-checker tool is only as useful as its
-false-positive rate, and Sherlock didn't give you any way to tell a confident hit from a shaky one.
+false-positive rate, and Sherlock didn't give you any way to tell a confident hit from a shaky one, or
+recover from a site that was just slow to answer.
 
 For the base tool's own usage and the full site list, see upstream's README
 (`docs/pyproject/README.md`) or the [project site](https://sherlock-project.github.io/).
 
-## What's different from upstream
+## This fork vs. upstream
+
+| | Upstream `sherlock-project/sherlock` | This fork |
+| --- | --- | --- |
+| Confidence on a hit | None — every `CLAIMED` result is reported the same way, soft-404s included | `--verify`: re-checks every hit against a canary username, flags low-confidence results |
+| A transient error (timeout, rate limit) | Reported `Unknown` and left there | `--retry N`: re-checks only the `Unknown` sites, up to N times |
+| A run where every request fails | Prints `Search completed with 0 results`, exit `0` — identical to a clean empty search | Explicit warning, exit `2` |
+| `--output` + a `{?}` wildcard | Silently overwrites itself, only the last variant survives¹ | Rejected up front with a clear error¹ |
+| `--csv` / `--xlsx` + `--output`/`--folderoutput` | Ignored — always writes to the current directory¹ | Honored, same as every other export format¹ |
+| Structured export | None | `--export-json FILENAME` |
+| Report format | `.txt`, `.csv`, `.xlsx` | Adds `--markdown` (a `.md` table, confidence flagged inline) |
+
+¹ Also submitted upstream as [sherlock-project/sherlock#3172](https://github.com/sherlock-project/sherlock/pull/3172) — if/when that's merged, those two rows stop being a difference.
+
+## What's different from upstream, in detail
 
 ### `--verify`: tells you which hits are actually trustworthy
 
@@ -67,6 +82,38 @@ formats requested together don't collide and overwrite each other.
 
 A structured, one-record-per-site JSON export (username, site, status, confidence, URLs, HTTP status,
 query time, context) for anyone piping Sherlock's results into another tool instead of parsing text.
+
+### `--retry N`: recovers from a site that was just slow
+
+A site that times out, hits a connection error, or gets rate-limited during the run is marked `Unknown`
+and stays that way, even though the real answer is "we don't know yet," not "no match." `--retry N`
+re-checks only the sites still `Unknown` after the first pass, up to N more times, and leaves every site
+that already got a real answer (`Claimed`/`Available`/`Illegal`/`WAF`) alone. Combined with `--verify`,
+a site that only succeeds on a retry still gets verified — the verification pass runs once at the end,
+after retries, not before them.
+
+```
+$ sherlock --site GitHub --proxy http://dead-proxy:1 --retry 2 torvalds
+
+[*] Checking username torvalds on:
+
+[*] Retrying 1 site(s) that returned Unknown (attempt 1/2)...
+[*] Checking username torvalds on:
+
+[*] Retrying 1 site(s) that returned Unknown (attempt 2/2)...
+```
+
+### `--markdown`: a report you can paste straight into an issue or a doc
+
+A `.md` table report (site / status / URL), resolved through the same `--output`/`--folderoutput` logic
+as every other format. Low-confidence results (from `--verify`) are flagged inline:
+
+```
+| Site | Status | URL |
+| --- | --- | --- |
+| GitHub | Claimed | [https://www.github.com/torvalds](https://www.github.com/torvalds) |
+| Reddit | Claimed ⚠️ low confidence | [https://www.reddit.com/user/torvalds](https://www.reddit.com/user/torvalds) |
+```
 
 ## Everything else
 
