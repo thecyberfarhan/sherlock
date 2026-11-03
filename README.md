@@ -8,6 +8,40 @@ recover from a site that was just slow to answer.
 For the base tool's own usage and the full site list, see upstream's README
 (`docs/pyproject/README.md`) or the [project site](https://sherlock-project.github.io/).
 
+## Install
+
+This fork isn't on PyPI (that name points to upstream), so install it from source. It's a plain
+`poetry-core` package, so `pip install -e .` works once you have Python, pip and git.
+
+### Arch Linux
+
+```bash
+sudo pacman -S --needed python python-pip git
+git clone https://github.com/thecyberfarhan/sherlock.git
+cd sherlock
+python -m venv .venv && source .venv/bin/activate
+pip install -e .
+```
+
+### Kali Linux, Parrot OS (same steps, both Debian-based)
+
+```bash
+sudo apt update && sudo apt install -y python3 python3-pip python3-venv git
+git clone https://github.com/thecyberfarhan/sherlock.git
+cd sherlock
+python3 -m venv .venv && source .venv/bin/activate
+pip install -e .
+```
+
+Then, on any of the above:
+
+```bash
+sherlock --help
+```
+
+The virtual environment (`.venv`) only needs activating in the shell you're using it from --
+`deactivate`, or just open a new terminal, to leave it.
+
 ## This fork vs. upstream
 
 | | Upstream `sherlock-project/sherlock` | This fork |
