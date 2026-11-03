@@ -92,6 +92,50 @@ class QueryNotify:
         """
 
 
+    def verify_start(self, count):
+        """Notify Verify Start.
+
+        Called once, before the canary-verification pass begins (only when
+        --verify was requested and at least one result came back CLAIMED).
+
+        Keyword Arguments:
+        self                   -- This object.
+        count                   -- Number of CLAIMED results about to be
+                                   re-checked.
+
+        Return Value:
+        Nothing.
+        """
+
+
+    def verify_update(self, result):
+        """Notify Verify Update.
+
+        Called once per site after its canary probe has been classified, so
+        a caller can report sites whose confidence was downgraded.
+
+        Keyword Arguments:
+        self                   -- This object.
+        result                  -- QueryResult(), with .confidence now set.
+
+        Return Value:
+        Nothing.
+        """
+
+
+    def verify_finish(self):
+        """Notify Verify Finish.
+
+        Called once after every CLAIMED result has been re-checked.
+
+        Keyword Arguments:
+        self                   -- This object.
+
+        Return Value:
+        Nothing.
+        """
+
+
     def __str__(self):
         """Convert Object To String.
 
@@ -132,6 +176,12 @@ class QueryNotifyPrint(QueryNotify):
         self.verbose = verbose
         self.print_all = print_all
         self.browse = browse
+        # Per-run counters, used to tell a genuinely clean "nothing found" run
+        # apart from a run where every single request failed (dead proxy, no
+        # network, etc) but still prints "0 results" and exits 0 either way.
+        self.claimed_count = 0
+        self.unknown_count = 0
+        self.checked_count = 0
 
 
     def start(self, message):
@@ -187,6 +237,9 @@ class QueryNotifyPrint(QueryNotify):
         Nothing.
         """
         self.result = result
+        self.checked_count += 1
+        if result.status == QueryStatus.UNKNOWN:
+            self.unknown_count += 1
 
         response_time_text = ""
         if self.result.query_time is not None and self.verbose is True:
@@ -194,6 +247,7 @@ class QueryNotifyPrint(QueryNotify):
 
         # Output to the terminal is desired.
         if result.status == QueryStatus.CLAIMED:
+            self.claimed_count += 1
             self.countResults()
             print(Style.BRIGHT + Fore.WHITE + "[" +
                   Fore.GREEN + "+" +
@@ -249,6 +303,43 @@ class QueryNotifyPrint(QueryNotify):
             )
 
 
+    def verify_start(self, count):
+        """Notify Verify Start. See QueryNotify.verify_start()."""
+        print(Style.BRIGHT + Fore.GREEN + "[" +
+              Fore.YELLOW + "*" +
+              Fore.GREEN + "] Verifying" +
+              Fore.WHITE + f" {count} " +
+              Fore.GREEN + "claimed result(s) against a canary username...")
+
+    def verify_update(self, result):
+        """Notify Verify Update. See QueryNotify.verify_update()."""
+        if result.confidence == "low":
+            print(Style.BRIGHT + Fore.WHITE + "[" +
+                  Fore.YELLOW + "!" +
+                  Fore.WHITE + "]" +
+                  Fore.GREEN + f" {result.site_name}:" +
+                  Fore.YELLOW + " likely false positive" +
+                  Fore.WHITE + " (a random, unregistered username also came back \"claimed\" here)")
+
+    def verify_finish(self):
+        """Notify Verify Finish. See QueryNotify.verify_finish()."""
+        print('\r')
+
+    def unreliable_run(self):
+        """Was This Run Unreliable?
+
+        True when every single site check in this run came back UNKNOWN
+        (request errors, timeouts, a dead proxy, no network, ...). A run
+        like that previously printed "Search completed with 0 results",
+        identical to a real, successful search that genuinely found nothing.
+
+        Return Value:
+        Boolean: True if the run has at least one checked site and every
+        one of them errored out.
+        """
+        return self.checked_count > 0 and self.unknown_count == self.checked_count
+
+
     def finish(self, message="The processing has been finished."):
         """Notify Finish.
         Will print the last line to the standard output.
@@ -259,6 +350,18 @@ class QueryNotifyPrint(QueryNotify):
         Nothing.
         """
         NumberOfResults = self.countResults() - 1
+
+        if self.unreliable_run():
+            print(Style.BRIGHT + Fore.RED + "[" +
+                  Fore.YELLOW + "!" +
+                  Fore.RED + "] Every site check failed" +
+                  Fore.WHITE + f" ({self.checked_count}/{self.checked_count})" +
+                  Fore.RED + " -- this is not a clean \"not found\" result, something" +
+                  " is blocking the requests themselves (proxy, network, rate limit).")
+            print(Style.BRIGHT + Fore.RED + "[" +
+                  Fore.YELLOW + "!" +
+                  Fore.RED + "] Re-run with --verbose to see the error for each site, " +
+                  "or without --proxy to rule that out.")
 
         print(Style.BRIGHT + Fore.GREEN + "[" +
               Fore.YELLOW + "*" +

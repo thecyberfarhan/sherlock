@@ -33,7 +33,7 @@ class QueryResult():
     Describes result of query about a given username.
     """
     def __init__(self, username, site_name, site_url_user, status,
-                 query_time=None, context=None):
+                 query_time=None, context=None, confidence=None):
         """Create Query Result Object.
 
         Contains information about a specific method of detecting usernames on
@@ -57,6 +57,14 @@ class QueryResult():
                                   an error, this might indicate the type of
                                   error that occurred.
                                   Default of None.
+        confidence             -- String, one of "high" or "low", only set when
+                                  --verify was used. "low" means a canary probe
+                                  (a near-certainly-nonexistent username) against
+                                  the same site also came back CLAIMED, so this
+                                  site's detection method likely can't tell a real
+                                  account from a missing one for this query (soft
+                                  404, decommissioned instance, over-eager WAF
+                                  page, etc). Default of None (not checked).
 
         Return Value:
         Nothing.
@@ -68,6 +76,7 @@ class QueryResult():
         self.status        = status
         self.query_time    = query_time
         self.context       = context
+        self.confidence    = confidence
 
 
     def __str__(self):
@@ -84,5 +93,7 @@ class QueryResult():
             # There is extra context information available about the results.
             # Append it to the normal response text.
             status += f" ({self.context})"
+        if self.confidence == "low":
+            status += " [unverified: canary check also matched]"
 
         return status

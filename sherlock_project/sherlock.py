@@ -17,6 +17,8 @@ except ImportError:
     sys.exit(1)
 
 import csv
+import json
+import secrets
 import signal
 import pandas as pd
 import os
@@ -142,6 +144,220 @@ def get_response(request_future, error_type, social_network):
     return response, error_context, exception_text
 
 
+# As WAFs advance and evolve, they will occasionally block Sherlock and
+# lead to false positives and negatives. Fingerprints should be added
+# here to filter results that fail to bypass WAFs. Fingerprints should
+# be highly targetted. Comment at the end of each fingerprint to
+# indicate target and date fingerprinted.
+WAF_HIT_MESSAGES = [
+    r'.loading-spinner{visibility:hidden}body.no-js .challenge-running{display:none}body.dark{background-color:#222;color:#d9d9d9}body.dark a{color:#fff}body.dark a:hover{color:#ee730a;text-decoration:underline}body.dark .lds-ring div{border-color:#999 transparent transparent}body.dark .font-red{color:#b20f03}body.dark', # 2024-05-13 Cloudflare
+    r'<span id="challenge-error-text">', # 2024-11-11 Cloudflare error page
+    r'AwsWafIntegration.forceRefreshToken', # 2024-11-11 Cloudfront (AWS)
+    r'{return l.onPageView}}),Object.defineProperty(r,"perimeterxIdentifiers",{enumerable:' # 2024-04-09 PerimeterX / Human Security
+]
+
+
+def classify_status(net_info, error_type, social_network, r, error_text):
+    """Classify Response.
+
+    Pure function: given a site's detection rules and an already-completed
+    response, decides CLAIMED / AVAILABLE / UNKNOWN / WAF. This is the exact
+    decision logic the main sherlock() loop uses, pulled out on its own so
+    the canary verification pass (see verify_claims()) can run the identical
+    classification against a second, known-fake username and compare notes.
+
+    Keyword Arguments:
+    net_info               -- Site definition dict (from data.json).
+    error_type              -- List of detection method names for this site.
+    social_network          -- String name of the site, only used in the
+                               "unknown error type" message.
+    r                       -- Response object, or None if the request failed.
+    error_text              -- Error context string if get_response() caught
+                               an exception, else None.
+
+    Return Value:
+    Tuple of (QueryStatus, error_context_or_None).
+    """
+    query_status = QueryStatus.UNKNOWN
+    error_context = None
+
+    if error_text is not None:
+        error_context = error_text
+
+    elif any(hitMsg in r.text for hitMsg in WAF_HIT_MESSAGES):
+        query_status = QueryStatus.WAF
+
+    else:
+        if any(errtype not in ["message", "status_code", "response_url"] for errtype in error_type):
+            error_context = f"Unknown error type '{error_type}' for {social_network}"
+            query_status = QueryStatus.UNKNOWN
+        else:
+            if "message" in error_type:
+                # error_flag True denotes no error found in the HTML
+                # error_flag False denotes error found in the HTML
+                error_flag = True
+                errors = net_info.get("errorMsg")
+                # errors will hold the error message
+                # it can be string or list
+                # by isinstance method we can detect that
+                # and handle the case for strings as normal procedure
+                # and if its list we can iterate the errors
+                if isinstance(errors, str):
+                    # Checks if the error message is in the HTML
+                    # if error is present we will set flag to False
+                    if errors in r.text:
+                        error_flag = False
+                else:
+                    # If it's list, it will iterate all the error message
+                    for error in errors:
+                        if error in r.text:
+                            error_flag = False
+                            break
+                if error_flag:
+                    query_status = QueryStatus.CLAIMED
+                else:
+                    query_status = QueryStatus.AVAILABLE
+
+            if "status_code" in error_type and query_status is not QueryStatus.AVAILABLE:
+                error_codes = net_info.get("errorCode")
+                query_status = QueryStatus.CLAIMED
+
+                # Type consistency, allowing for both singlets and lists in manifest
+                if isinstance(error_codes, int):
+                    error_codes = [error_codes]
+
+                if error_codes is not None and r.status_code in error_codes:
+                    query_status = QueryStatus.AVAILABLE
+                elif r.status_code >= 300 or r.status_code < 200:
+                    query_status = QueryStatus.AVAILABLE
+
+            if "response_url" in error_type and query_status is not QueryStatus.AVAILABLE:
+                # For this detection method, we have turned off the redirect.
+                # So, there is no need to check the response URL: it will always
+                # match the request.  Instead, we will ensure that the response
+                # code indicates that the request was successful (i.e. no 404, or
+                # forward to some odd redirect).
+                if 200 <= r.status_code < 300:
+                    query_status = QueryStatus.CLAIMED
+                else:
+                    query_status = QueryStatus.AVAILABLE
+
+    return query_status, error_context
+
+
+def canary_username() -> str:
+    """Generate A Canary Username.
+
+    Returns a username that is, for all practical purposes, guaranteed not to
+    be registered anywhere: a random 24-character hex string prefixed so it
+    reads clearly as a probe if it ever shows up in a log somewhere.
+
+    Return Value:
+    String containing the canary username for this run.
+    """
+    return "sherlock-canary-" + secrets.token_hex(12)
+
+
+def verify_claims(
+    claimed: list[tuple[str, dict]],
+    query_notify: "QueryNotify",
+    proxy: Optional[str] = None,
+    timeout: int = 60,
+) -> None:
+    """Verify Claimed Results.
+
+    For every site that came back CLAIMED, fire the exact same request
+    against that site a second time, but for a random username that cannot
+    possibly be registered. If the site says THAT is claimed too, its
+    detection method can't actually tell a real account from a missing one
+    for this query (a soft-404 page, a decommissioned instance that 200s
+    everything, an over-eager WAF challenge page, etc) -- so the original
+    result's confidence is set to "low" instead of being reported as a
+    confident hit. If the canary comes back AVAILABLE (or anything other
+    than CLAIMED), the original result is corroborated and marked "high".
+
+    This is deliberately a second, separate pass rather than folded into the
+    main sherlock() loop: it only ever touches sites that already came back
+    CLAIMED, so a user who never passes --verify pays no extra requests at
+    all, and a run that does use it is easy to reason about (one canary
+    probe per claimed site, nothing more).
+
+    Keyword Arguments:
+    claimed                -- List of (social_network, net_info) tuples for
+                              every site whose result was CLAIMED.
+    query_notify            -- QueryNotify object; used only to report
+                               progress for the verification pass.
+    proxy                   -- String indicating the proxy URL.
+    timeout                 -- Time in seconds to wait before timing out
+                               request.
+
+    Return Value:
+    Nothing. Each net_info's "status" QueryResult is updated in place with
+    its confidence field set to "high" or "low".
+    """
+    if not claimed:
+        return
+
+    canary = canary_username()
+    query_notify.verify_start(len(claimed))
+
+    underlying_session = requests.session()
+    max_workers = min(20, len(claimed))
+    session = SherlockFuturesSession(max_workers=max_workers, session=underlying_session)
+
+    futures = {}
+    for social_network, net_info in claimed:
+        headers = {
+            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:129.0) Gecko/20100101 Firefox/129.0",
+        }
+        if "headers" in net_info:
+            headers.update(net_info["headers"])
+
+        url = interpolate_string(net_info["url"], canary.replace(' ', '%20'))
+        request_payload = net_info.get("request_payload")
+        if request_payload is not None:
+            request_payload = interpolate_string(request_payload, canary)
+
+        url_probe = net_info.get("urlProbe")
+        url_probe = url if url_probe is None else interpolate_string(url_probe, canary)
+
+        request_method = net_info.get("request_method")
+        if request_method == "HEAD":
+            request = session.head
+        elif request_method == "POST":
+            request = session.post
+        elif request_method == "PUT":
+            request = session.put
+        elif net_info["errorType"] == "status_code":
+            request = session.head
+        else:
+            request = session.get
+
+        allow_redirects = net_info["errorType"] != "response_url"
+        kwargs = dict(url=url_probe, headers=headers, allow_redirects=allow_redirects,
+                      timeout=timeout, json=request_payload)
+        if proxy is not None:
+            kwargs["proxies"] = {"http": proxy, "https": proxy}
+
+        futures[social_network] = (net_info, request(**kwargs))
+
+    for social_network, (net_info, future) in futures.items():
+        error_type = net_info["errorType"]
+        if isinstance(error_type, str):
+            error_type = [error_type]
+
+        r, error_text, _exc = get_response(
+            request_future=future, error_type=error_type, social_network=social_network
+        )
+        canary_status, _ctx = classify_status(net_info, error_type, social_network, r, error_text)
+
+        result: QueryResult = net_info["result_ref"]
+        result.confidence = "low" if canary_status == QueryStatus.CLAIMED else "high"
+        query_notify.verify_update(result)
+
+    query_notify.verify_finish()
+
+
 def interpolate_string(input_object, username):
     if isinstance(input_object, str):
         return input_object.replace("{}", username)
@@ -176,6 +392,7 @@ def sherlock(
     dump_response: bool = False,
     proxy: Optional[str] = None,
     timeout: int = 60,
+    verify: bool = False,
 ) -> dict[str, dict[str, str | QueryResult]]:
     """Run Sherlock Analysis.
 
@@ -191,6 +408,13 @@ def sherlock(
     proxy                  -- String indicating the proxy URL
     timeout                -- Time in seconds to wait before timing out request.
                               Default is 60 seconds.
+    verify                  -- If True, every CLAIMED result is re-checked with
+                              a random, certainly-unregistered canary username
+                              against the same site; a site whose detection
+                              can't tell the two apart gets marked low
+                              confidence instead of being reported as a
+                              confident hit. See verify_claims().
+                              Default is False (no extra requests).
 
     Return Value:
     Dictionary containing results from report. Key of dictionary is the name
@@ -376,81 +600,9 @@ def sherlock(
         except Exception:
             response_text = ""
 
-        query_status = QueryStatus.UNKNOWN
-        error_context = None
-
-        # As WAFs advance and evolve, they will occasionally block Sherlock and
-        # lead to false positives and negatives. Fingerprints should be added
-        # here to filter results that fail to bypass WAFs. Fingerprints should
-        # be highly targetted. Comment at the end of each fingerprint to
-        # indicate target and date fingerprinted.
-        WAFHitMsgs = [
-            r'.loading-spinner{visibility:hidden}body.no-js .challenge-running{display:none}body.dark{background-color:#222;color:#d9d9d9}body.dark a{color:#fff}body.dark a:hover{color:#ee730a;text-decoration:underline}body.dark .lds-ring div{border-color:#999 transparent transparent}body.dark .font-red{color:#b20f03}body.dark', # 2024-05-13 Cloudflare
-            r'<span id="challenge-error-text">', # 2024-11-11 Cloudflare error page
-            r'AwsWafIntegration.forceRefreshToken', # 2024-11-11 Cloudfront (AWS)
-            r'{return l.onPageView}}),Object.defineProperty(r,"perimeterxIdentifiers",{enumerable:' # 2024-04-09 PerimeterX / Human Security
-        ]
-
-        if error_text is not None:
-            error_context = error_text
-
-        elif any(hitMsg in r.text for hitMsg in WAFHitMsgs):
-            query_status = QueryStatus.WAF
-
-        else:
-            if any(errtype not in ["message", "status_code", "response_url"] for errtype in error_type):
-                error_context = f"Unknown error type '{error_type}' for {social_network}"
-                query_status = QueryStatus.UNKNOWN
-            else:
-                if "message" in error_type:
-                    # error_flag True denotes no error found in the HTML
-                    # error_flag False denotes error found in the HTML
-                    error_flag = True
-                    errors = net_info.get("errorMsg")
-                    # errors will hold the error message
-                    # it can be string or list
-                    # by isinstance method we can detect that
-                    # and handle the case for strings as normal procedure
-                    # and if its list we can iterate the errors
-                    if isinstance(errors, str):
-                        # Checks if the error message is in the HTML
-                        # if error is present we will set flag to False
-                        if errors in r.text:
-                            error_flag = False
-                    else:
-                        # If it's list, it will iterate all the error message
-                        for error in errors:
-                            if error in r.text:
-                                error_flag = False
-                                break
-                    if error_flag:
-                        query_status = QueryStatus.CLAIMED
-                    else:
-                        query_status = QueryStatus.AVAILABLE
-
-                if "status_code" in error_type and query_status is not QueryStatus.AVAILABLE:
-                    error_codes = net_info.get("errorCode")
-                    query_status = QueryStatus.CLAIMED
-
-                    # Type consistency, allowing for both singlets and lists in manifest
-                    if isinstance(error_codes, int):
-                        error_codes = [error_codes]
-
-                    if error_codes is not None and r.status_code in error_codes:
-                        query_status = QueryStatus.AVAILABLE
-                    elif r.status_code >= 300 or r.status_code < 200:
-                        query_status = QueryStatus.AVAILABLE
-
-                if "response_url" in error_type and query_status is not QueryStatus.AVAILABLE:
-                    # For this detection method, we have turned off the redirect.
-                    # So, there is no need to check the response URL: it will always
-                    # match the request.  Instead, we will ensure that the response
-                    # code indicates that the request was successful (i.e. no 404, or
-                    # forward to some odd redirect).
-                    if 200 <= r.status_code < 300:
-                        query_status = QueryStatus.CLAIMED
-                    else:
-                        query_status = QueryStatus.AVAILABLE
+        query_status, error_context = classify_status(
+            net_info, error_type, social_network, r, error_text
+        )
 
         if dump_response:
             print("+++++++++++++++++++++")
@@ -490,6 +642,7 @@ def sherlock(
             context=error_context,
         )
         query_notify.update(result)
+        net_info["result_ref"] = result
 
         # Save status of request
         results_site["status"] = result
@@ -500,6 +653,14 @@ def sherlock(
 
         # Add this site's results into final dictionary with all of the other results.
         results_total[social_network] = results_site
+
+    if verify:
+        claimed = [
+            (social_network, net_info)
+            for social_network, net_info in site_data.items()
+            if "result_ref" in net_info and net_info["result_ref"].status == QueryStatus.CLAIMED
+        ]
+        verify_claims(claimed, query_notify, proxy=proxy, timeout=timeout)
 
     return results_total
 
@@ -693,6 +854,32 @@ def main():
         help="Ignore upstream exclusions (may return more false positives)",
     )
 
+    parser.add_argument(
+        "--verify",
+        action="store_true",
+        dest="verify",
+        default=False,
+        help=(
+            "Re-check every CLAIMED result with a random, certainly-unregistered "
+            "canary username against the same site, and mark results whose "
+            "detection can't tell the two apart as low confidence instead of a "
+            "confident hit. Doubles the requests sent to sites that claimed a hit; "
+            "sends none to sites that didn't."
+        ),
+    )
+
+    parser.add_argument(
+        "--export-json",
+        metavar="FILENAME",
+        dest="export_json",
+        default=None,
+        help=(
+            "Write a structured JSON report (username, site, status, confidence, "
+            "url, http_status, query_time_s, context) to FILENAME. With multiple "
+            "usernames, FILENAME is used as the extension instead (<username>.<FILENAME>)."
+        ),
+    )
+
     args = parser.parse_args()
 
     # If the user presses CTRL-C, exit gracefully without throwing errors
@@ -727,11 +914,6 @@ def main():
     # Check if both output methods are entered as input.
     if args.output is not None and args.folderoutput is not None:
         print("You can only use one of the output methods.")
-        sys.exit(1)
-
-    # Check validity for single username output.
-    if args.output is not None and len(args.username) != 1:
-        print("You can only use --output with a single username")
         sys.exit(1)
 
     # Create object with all information about sites we are aware of.
@@ -812,6 +994,39 @@ def main():
                 all_usernames.append(name)
         else:
             all_usernames.append(username)
+
+    # Check validity for single username output. This has to happen AFTER the
+    # {?} wildcard is expanded above: a single "name{?}" argument looks like
+    # one username here but turns into three (name_, name-, name.) by the
+    # time the loop below runs. Checking len(args.username) (the old
+    # behaviour) let that case slip through, and --output would then get
+    # silently overwritten by each variant's results in turn, so only the
+    # last of the three ever made it to disk.
+    if args.output is not None and len(all_usernames) != 1:
+        print(
+            "You can only use --output with a single username "
+            "(this includes a {?} wildcard, which expands to more than one)."
+        )
+        sys.exit(1)
+
+    def output_path(filename, extension):
+        """Resolve the output path for one username's report, honouring
+        --output / --folderoutput consistently across every export format
+        (previously --csv and --xlsx ignored both and always wrote to the
+        current directory, and --xlsx additionally ignored --folderoutput).
+        When --output is given, every format shares its directory and base
+        name but keeps its own extension -- returning args.output verbatim
+        for every format made --csv and --txt silently overwrite each other
+        at the exact same path when both were requested together."""
+        if args.output:
+            base_noext, _ = os.path.splitext(args.output)
+            return f"{base_noext}.{extension}"
+        base = f"{filename}.{extension}"
+        if args.folderoutput:
+            os.makedirs(args.folderoutput, exist_ok=True)
+            return os.path.join(args.folderoutput, base)
+        return base
+
     for username in all_usernames:
         results = sherlock(
             username,
@@ -820,19 +1035,11 @@ def main():
             dump_response=args.dump_response,
             proxy=args.proxy,
             timeout=args.timeout,
+            verify=args.verify,
         )
 
-        if args.output:
-            result_file = args.output
-        elif args.folderoutput:
-            # The usernames results should be stored in a targeted folder.
-            # If the folder doesn't exist, create it first
-            os.makedirs(args.folderoutput, exist_ok=True)
-            result_file = os.path.join(args.folderoutput, f"{username}.txt")
-        else:
-            result_file = f"{username}.txt"
-
         if args.output_txt:
+            result_file = output_path(username, "txt")
             with open(result_file, "w", encoding="utf-8") as file:
                 exists_counter = 0
                 for website_name in results:
@@ -842,14 +1049,29 @@ def main():
                         file.write(dictionary["url_user"] + "\n")
                 file.write(f"Total Websites Username Detected On : {exists_counter}\n")
 
-        if args.csv:
-            result_file = f"{username}.csv"
-            if args.folderoutput:
-                # The usernames results should be stored in a targeted folder.
-                # If the folder doesn't exist, create it first
-                os.makedirs(args.folderoutput, exist_ok=True)
-                result_file = os.path.join(args.folderoutput, result_file)
+        if args.export_json:
+            result_file = args.export_json if len(all_usernames) == 1 else f"{username}.{args.export_json}"
+            records = []
+            for site, dictionary in results.items():
+                status = dictionary["status"]
+                if args.print_found and not args.print_all and status.status != QueryStatus.CLAIMED:
+                    continue
+                records.append({
+                    "username": username,
+                    "site": site,
+                    "status": str(status.status),
+                    "confidence": status.confidence,
+                    "url_main": dictionary["url_main"],
+                    "url_user": dictionary["url_user"],
+                    "http_status": dictionary["http_status"],
+                    "query_time_s": status.query_time,
+                    "context": status.context,
+                })
+            with open(result_file, "w", encoding="utf-8") as jf:
+                json.dump({"username": username, "results": records}, jf, indent=2)
 
+        if args.csv:
+            result_file = output_path(username, "csv")
             with open(result_file, "w", newline="", encoding="utf-8") as csv_report:
                 writer = csv.writer(csv_report)
                 writer.writerow(
@@ -859,6 +1081,7 @@ def main():
                         "url_main",
                         "url_user",
                         "exists",
+                        "confidence",
                         "http_status",
                         "response_time_s",
                     ]
@@ -881,6 +1104,7 @@ def main():
                             results[site]["url_main"],
                             results[site]["url_user"],
                             str(results[site]["status"].status),
+                            results[site]["status"].confidence or "",
                             results[site]["http_status"],
                             response_time_s,
                         ]
@@ -891,6 +1115,7 @@ def main():
             url_main = []
             url_user = []
             exists = []
+            confidence = []
             http_status = []
             response_time_s = []
 
@@ -911,6 +1136,7 @@ def main():
                 url_main.append(results[site]["url_main"])
                 url_user.append(results[site]["url_user"])
                 exists.append(str(results[site]["status"].status))
+                confidence.append(results[site]["status"].confidence or "")
                 http_status.append(results[site]["http_status"])
 
             DataFrame = pd.DataFrame(
@@ -920,14 +1146,21 @@ def main():
                     "url_main": [f'=HYPERLINK(\"{u}\")' for u in url_main],
                     "url_user": [f'=HYPERLINK(\"{u}\")' for u in url_user],
                     "exists": exists,
+                    "confidence": confidence,
                     "http_status": http_status,
                     "response_time_s": response_time_s,
                 }
             )
-            DataFrame.to_excel(f"{username}.xlsx", sheet_name="sheet1", index=False)
+            DataFrame.to_excel(output_path(username, "xlsx"), sheet_name="sheet1", index=False)
 
         print()
     query_notify.finish()
+
+    if query_notify.unreliable_run():
+        # Every check in this run errored out before it could determine
+        # anything -- that is not the same thing as a clean "not found", so
+        # don't exit 0 and let a script mistake this for a real result.
+        sys.exit(2)
 
 
 if __name__ == "__main__":
