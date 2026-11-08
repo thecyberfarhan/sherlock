@@ -1,5 +1,9 @@
 # Sherlock (fork)
 
+![Python](https://img.shields.io/badge/-Python-3776AB?style=flat-square&logo=python&logoColor=white)
+![Fork](https://img.shields.io/badge/-fork-B4232C?style=flat-square)
+![Upstream PR open](https://img.shields.io/badge/upstream%20PR-open-444?style=flat-square)
+
 This is a fork of [sherlock-project/sherlock](https://github.com/sherlock-project/sherlock) with a few
 additions on top of upstream, built around one idea: a username-checker tool is only as useful as its
 false-positive rate, and Sherlock didn't give you any way to tell a confident hit from a shaky one, or
