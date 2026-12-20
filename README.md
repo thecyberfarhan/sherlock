@@ -1,7 +1,7 @@
 # Sherlock
 
 > Finds a username across hundreds of sites, with a way to tell a confident hit from a false
-> positive — upstream had no way to do that at all.
+> positive, which upstream had no way to do at all.
 
 ![Python](https://img.shields.io/badge/-Python-3776AB?style=flat-square&logo=python&logoColor=white)
 ![Fork](https://img.shields.io/badge/-fork-B4232C?style=flat-square)
