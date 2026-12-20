@@ -34,8 +34,9 @@ around fixing exactly that, plus the export bugs that lost data silently.
   against a real site.
 - Finding and fixing real data-loss bugs (the `{?}` wildcard and the `--csv`/`--xlsx` cases
   below), both reproduced before being fixed.
-- Contributing upstream: the export fixes are filed as [sherlock-project/sherlock#3172](https://github.com/sherlock-project/sherlock/pull/3172),
-  open at the time of writing.
+- Contributing upstream: the export fixes were accepted into Sherlock itself, shipped in
+  [sherlock-project/sherlock#3331](https://github.com/sherlock-project/sherlock/pull/3331) (Dec 2026) from my
+  [#3172](https://github.com/sherlock-project/sherlock/pull/3172).
 
 ## Requirements
 
@@ -184,7 +185,7 @@ scales with how many hits came back.
 | Structured export | None | `--export-json` |
 | Report format | `.txt`, `.csv`, `.xlsx` | Adds `--markdown` |
 
-\* Also submitted upstream as [sherlock-project/sherlock#3172](https://github.com/sherlock-project/sherlock/pull/3172); if that's merged, those two rows stop being a difference.
+\* Accepted upstream: these two fixes shipped in Sherlock itself with [sherlock-project/sherlock#3331](https://github.com/sherlock-project/sherlock/pull/3331) (Dec 2026, from my [#3172](https://github.com/sherlock-project/sherlock/pull/3172)), so current upstream behaves the same on these two rows. The upstream column shows how it behaved before.
 
 ## What changed
 
